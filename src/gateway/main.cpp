@@ -107,6 +107,11 @@ static portMUX_TYPE maskMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint8_t thrMask       = 0;   // latch: bit i = node i+1 pernah/sedang di luar rentang
 volatile uint8_t sensFaultMask = 0;   // sensor fault terkonfirmasi
 uint8_t inRangeStreak[NUM_NODES], faultStreak[NUM_NODES];
+uint8_t violSide[NUM_NODES];      // sisi batas yang dilanggar (VIOL_*), untuk hysteresis per sisi
+#define VIOL_T_HI 1
+#define VIOL_T_LO 2
+#define VIOL_H_HI 4
+#define VIOL_H_LO 8
 uint8_t offlineMask = 0, faultMask = 0;          // dihitung di loop
 uint8_t prevThrMask = 0, prevFaultMask = 0;
 bool    alarmActive = false;                     // = thrMask != 0
@@ -354,13 +359,21 @@ static void processSample(int idx, const sensor_packet_t &pkt) {
   }
   faultStreak[idx] = 0;
   float t = pkt.temperature, h = pkt.humidity;
-  bool out = (t < th.tMin || t > th.tMax || h < th.hMin || h > th.hMax);
-  bool wellInside = (t >= th.tMin + HYST_T && t <= th.tMax - HYST_T && h >= th.hMin + HYST_H && h <= th.hMax - HYST_H);
+  uint8_t side = (t > th.tMax ? VIOL_T_HI : 0) | (t < th.tMin ? VIOL_T_LO : 0) |
+                 (h > th.hMax ? VIOL_H_HI : 0) | (h < th.hMin ? VIOL_H_LO : 0);
   portENTER_CRITICAL(&maskMux);
   sensFaultMask &= ~bit;
-  if (out) { thrMask |= bit; inRangeStreak[idx] = 0; vioT = t; vioH = h; vioNode = idx + 1; }
-  else if (wellInside) { if (++inRangeStreak[idx] >= CLEAR_CONFIRM) thrMask &= ~bit; }
-  else inRangeStreak[idx] = 0;      // zona hysteresis: latch dipertahankan
+  if (side) {
+    thrMask |= bit; violSide[idx] |= side; inRangeStreak[idx] = 0; vioT = t; vioH = h; vioNode = idx + 1;
+  } else if (thrMask & bit) {
+    // Hysteresis hanya pada sisi yang dilanggar. Menuntut jarak dari KEDUA sisi membuat latch
+    // tidak pernah hilang bila jendela threshold sempit (mis. 30..35 C).
+    uint8_t v = violSide[idx];
+    bool recovered = !((v & VIOL_T_HI) && t > th.tMax - HYST_T) && !((v & VIOL_T_LO) && t < th.tMin + HYST_T) &&
+                     !((v & VIOL_H_HI) && h > th.hMax - HYST_H) && !((v & VIOL_H_LO) && h < th.hMin + HYST_H);
+    if (recovered) { if (++inRangeStreak[idx] >= CLEAR_CONFIRM) { thrMask &= ~bit; violSide[idx] = 0; } }
+    else inRangeStreak[idx] = 0;
+  } else violSide[idx] = 0;
   portEXIT_CRITICAL(&maskMux);
 }
 
