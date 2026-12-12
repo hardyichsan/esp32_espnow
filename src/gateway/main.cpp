@@ -15,7 +15,7 @@
  *
  *  WIRING: LCD I2C 20x4 SDA=GPIO21 SCL=GPIO22 | tombol GPIO27->GND | buzzer aktif GPIO26.
  *  Tombol: pendek = ganti halaman | saat buzzer bunyi = MUTE | tahan >=3 s saat normal = buka/tutup
- *          portal | tahan >=3 s saat alarm sudah di-mute = ACK paksa (hapus latch node offline).
+ *          portal | lepas setelah 3..8 s saat ada alarm = ACK paksa; tahan 8 s = portal.
  */
 
 // --- Blynk IoT: define HARUS sebelum include Blynk ---
@@ -66,6 +66,7 @@ uint8_t NODE_MAC[NUM_NODES][6] = {          // ISI dari mac_finder (urut node 1.
 #define NEVER_SEEN_GRACE_MS 90000UL         // node belum pernah terdengar -> fault setelah ini
 #define LCD_REFRESH_MS   500UL
 #define LONGPRESS_MS     3000UL
+#define PORTAL_HOLD_MS   8000UL             // tahan selama ini = portal, apa pun status alarm
 #define SHORTPRESS_MAX   1000UL
 
 #define HYST_T           2.0f
@@ -117,6 +118,7 @@ uint8_t prevThrMask = 0, prevFaultMask = 0;
 bool    alarmActive = false;                     // = thrMask != 0
 bool    muteThr = false, muteFault = false;
 uint32_t muteThrAt = 0, muteFaultAt = 0;
+volatile uint32_t chirpStart = 0; volatile uint8_t chirpCount = 0;   // bunyi konfirmasi tombol
 volatile uint8_t buzzMode = 0;
 volatile float vioT = NAN, vioH = NAN; volatile uint8_t vioNode = 0;   // sampel pemicu latch terakhir                   // 0 off, 1 threshold, 2 fault
 
@@ -137,6 +139,13 @@ uint8_t  wifiAttemptNo = 0, wifiBackoffIdx = 0;
 uint32_t nextPortalTry = 0, portalStartedAt = 0;
 bool     portalWasActive = false;
 String   savedSsid, savedPsk;
+
+#define MAX_NETS 5
+struct WifiEntry { char ssid[33]; char pass[65]; };
+WifiEntry nets[MAX_NETS]; uint8_t netCount = 0;   // urut: paling baru dipakai di depan
+bool     scanRunning = false;
+uint32_t scanStartedAt = 0;
+uint8_t  failsSinceScan = 0;
 
 bool nodeOnline(int i);
 void diagLoop();
@@ -176,6 +185,37 @@ void saveNetPrefs(uint8_t ch, const uint8_t *bssid) {
   prefs.end();
   gwChannel = ch;
   memcpy(gwBssid, bssid, 6); hasBssid = true;
+}
+
+void saveNets() {
+  prefs.begin("wifilist", false);
+  if (netCount) prefs.putBytes("nets", nets, netCount * sizeof(WifiEntry));
+  else prefs.remove("nets");
+  prefs.end();
+}
+void loadNets() {
+  prefs.begin("wifilist", true);
+  size_t len = prefs.getBytesLength("nets");
+  netCount = 0;
+  if (len && len <= sizeof(nets) && len % sizeof(WifiEntry) == 0 && prefs.getBytes("nets", nets, len) == len)
+    netCount = len / sizeof(WifiEntry);
+  prefs.end();
+}
+int findNet(const String &ssid) {
+  for (int i = 0; i < netCount; i++) if (ssid == nets[i].ssid) return i;
+  return -1;
+}
+// Taruh jaringan ini di urutan pertama; yang paling lama tidak dipakai terbuang.
+void rememberNet(const String &ssid, const String &pass) {
+  if (!ssid.length()) return;
+  int i = findNet(ssid);
+  if (i == 0 && pass == nets[0].pass) return;       // sudah benar: hemat tulis flash
+  if (i < 0) { i = netCount < MAX_NETS ? netCount++ : MAX_NETS - 1; }
+  for (; i > 0; i--) nets[i] = nets[i - 1];
+  memset(&nets[0], 0, sizeof(WifiEntry));
+  strncpy(nets[0].ssid, ssid.c_str(), 32); strncpy(nets[0].pass, pass.c_str(), 64);
+  saveNets();
+  Serial.printf("[WIFI] daftar tersimpan: %u jaringan, terbaru=%s\n", netCount, nets[0].ssid);
 }
 
 // ============================================================
@@ -480,6 +520,9 @@ static void buzzerTask(void *) {
     bool on = false;
     if (m == 1)      { ph = millis() % 300;  on = ph < 150; }     // threshold: beep-beep cepat
     else if (m == 2) { ph = millis() % 2000; on = ph < 300; }     // fault/offline: 1 beep panjang tiap 2 s
+    uint32_t dt = millis() - chirpStart;
+    if (chirpCount && dt < (uint32_t)chirpCount * 160) on = (dt % 160) < 80;
+    else chirpCount = 0;
     digitalWrite(PIN_BUZZER, on ? HIGH : LOW);
     vTaskDelay(pdMS_TO_TICKS(10));
   }
@@ -544,6 +587,7 @@ void portalStart() {
   wm.setConfigPortalTimeout(PORTAL_TIMEOUT_S);
   Serial.println("[PORTAL] start (non-blocking), monitoring tetap jalan");
   wifiConnecting = false;                  // jeda upaya connect sendiri selama portal
+  if (scanRunning) { scanRunning = false; WiFi.scanDelete(); }
   portalStartedAt = millis();
   wm.startConfigPortal(AP_NAME, AP_PASS);
   lcdPage = 3;
@@ -567,6 +611,7 @@ void lockChannel() {            // saat tidak connect: diam di channel node
 void wifiOnUp() {
   uint8_t ch = WiFi.channel();
   const uint8_t *b = WiFi.BSSID();
+  loadSavedCreds(); rememberNet(savedSsid, savedPsk); failsSinceScan = 0;
   Serial.printf("[WIFI] UP ssid=%s ip=%s ch=%u rssi=%d\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), ch, WiFi.RSSI());
   if (ch != gwChannel) Serial.printf("[WIFI] CHANNEL ROUTER %u != tersimpan %u. Node harus channel-hunting (perlu ~1-3 menit).\n", ch, gwChannel);
   if (b) saveNetPrefs(ch, b);
@@ -586,6 +631,32 @@ void wifiBeginAttempt() {
   WiFi.begin(savedSsid.c_str(), savedPsk.c_str(), gwChannel, locked ? gwBssid : nullptr, true);
   wifiConnecting = true;
   wifiAttemptStart = millis();
+}
+
+// Setelah 2x gagal: cari jaringan tersimpan lain yang terlihat, pilih sinyal terkuat.
+// Scan memindah-mindah channel, jadi paket node bisa hilang sesaat (~2-3 s); hanya saat WiFi putus.
+void scanService() {
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING && millis() - scanStartedAt < 15000) return;
+  scanRunning = false;
+  int best = -1, bestAp = -1, bestRssi = -127;
+  for (int a = 0; a < n; a++) {
+    int i = findNet(WiFi.SSID(a));
+    if (i >= 0 && WiFi.RSSI(a) > bestRssi) { best = i; bestAp = a; bestRssi = WiFi.RSSI(a); }
+  }
+  if (best >= 0) {
+    savedSsid = nets[best].ssid; savedPsk = nets[best].pass;
+    uint8_t bssid[6]; memcpy(bssid, WiFi.BSSID(bestAp), 6);
+    uint8_t ch = WiFi.channel(bestAp);
+    Serial.printf("[WIFI] scan: pilih '%s' ch=%u rssi=%d\n", savedSsid.c_str(), ch, bestRssi);
+    hasBssid = false;
+    WiFi.begin(savedSsid.c_str(), savedPsk.c_str(), ch, bssid, true);
+    wifiConnecting = true; wifiAttemptStart = millis();
+  } else {
+    Serial.println("[WIFI] scan: tidak ada jaringan tersimpan yang terlihat");
+    lockChannel();
+  }
+  WiFi.scanDelete();
 }
 
 void wifiService() {
@@ -621,6 +692,8 @@ portal_ended:
     return;
   }
 
+  if (scanRunning) { scanService(); return; }
+
   if (wifiConnecting) {
     if (millis() - wifiAttemptStart > WIFI_ATTEMPT_TIMEOUT_MS) {
       uint32_t d = WIFI_BACKOFF_S[wifiBackoffIdx] * 1000UL;
@@ -632,6 +705,11 @@ portal_ended:
       if (wifiBackoffIdx < (sizeof(WIFI_BACKOFF_S) / sizeof(WIFI_BACKOFF_S[0])) - 1) wifiBackoffIdx++;
       nextWifiTry = millis() + d;
       lockChannel();
+      if (netCount > 1 && ++failsSinceScan >= 2) {
+        failsSinceScan = 0;
+        scanRunning = WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING;
+        scanStartedAt = millis();
+      }
     }
     return;
   }
@@ -644,7 +722,17 @@ void handleSerialCmd(String c) {
   if (c.startsWith("wifi clear")) {
     WiFi.disconnect(false, true);
     savedSsid = ""; savedPsk = ""; wifiConnecting = false;
-    Serial.println("[WIFI] kredensial dihapus");
+    netCount = 0; saveNets();
+    Serial.println("[WIFI] semua kredensial dihapus");
+  } else if (c == "wifi list") {
+    Serial.printf("[WIFI] %u/%u jaringan tersimpan:\n", netCount, MAX_NETS);
+    for (int i = 0; i < netCount; i++) Serial.printf("  %d. %s\n", i + 1, nets[i].ssid);
+  } else if (c.startsWith("wifi forget ")) {
+    int i = findNet(c.substring(12));
+    if (i < 0) { Serial.println("[WIFI] SSID tidak ada di daftar"); return; }
+    for (; i + 1 < netCount; i++) nets[i] = nets[i + 1];
+    netCount--; saveNets();
+    Serial.println("[WIFI] dihapus dari daftar");
   } else if (c.startsWith("wifi ")) {
     int bar = c.indexOf('|');
     String ssid = c.substring(5, bar < 0 ? c.length() : bar);
@@ -671,10 +759,15 @@ void serialService() {
 // ============================================================
 bool soundingNow() { return (thrMask && !muteThr) || (faultMask && !muteFault); }
 
+void chirp(uint8_t n) { chirpStart = millis(); chirpCount = n; }
+
+// Tekan pendek = mute (bila bunyi) / ganti halaman LCD.
+// Tanpa alarm: tahan 3 s = buka/tutup portal.
+// Ada alarm: lepas setelah 3..8 s = ACK paksa; tahan 8 s = buka/tutup portal (latch tidak diubah).
 void handleButton() {
   static bool     stable = HIGH, lastRaw = HIGH;
   static uint32_t lastChange = 0, downTime = 0;
-  static bool     longFired = false, consumed = false;
+  static bool     done = false, consumed = false, ackArmed = false;
 
   bool raw = digitalRead(PIN_BUTTON);
   if (raw != lastRaw) { lastRaw = raw; lastChange = millis(); }
@@ -682,7 +775,7 @@ void handleButton() {
   if ((millis() - lastChange) > 30 && raw != stable) {
     stable = raw;
     if (stable == LOW) {
-      downTime = millis(); longFired = false; consumed = false;
+      downTime = millis(); done = false; consumed = false; ackArmed = false;
       if (soundingNow()) {                  // buzzer bunyi -> MUTE yang sedang bunyi
         if (thrMask && !muteThr)     { muteThr = true;   muteThrAt = millis(); }
         if (faultMask && !muteFault) { muteFault = true; muteFaultAt = millis(); }
@@ -691,7 +784,8 @@ void handleButton() {
       }
     } else {
       uint32_t dur = millis() - downTime;
-      if (!longFired && !consumed && dur < SHORTPRESS_MAX) {
+      if (!done && ackArmed) ackLatched();
+      else if (!done && !consumed && dur < SHORTPRESS_MAX) {
         uint8_t pages = wm.getConfigPortalActive() ? 4 : 3;
         lcdPage = (lcdPage + 1) % pages;
         lastLcdRefresh = 0;
@@ -699,11 +793,14 @@ void handleButton() {
     }
   }
 
-  if (stable == LOW && !longFired && !consumed && (millis() - downTime) >= LONGPRESS_MS) {
-    longFired = true;
-    if (thrMask || faultMask) ackLatched();                 // alarm sudah di-mute: tahan = ACK paksa
-    else if (wm.getConfigPortalActive()) portalStop();
-    else portalStart();
+  if (stable != LOW || done) return;
+  uint32_t held = millis() - downTime;
+  bool alarm = thrMask || faultMask;
+  if (held >= PORTAL_HOLD_MS || (held >= LONGPRESS_MS && !alarm && !consumed)) {
+    done = true; chirp(2);
+    if (wm.getConfigPortalActive()) portalStop(); else portalStart();
+  } else if (held >= LONGPRESS_MS && alarm && !consumed && !ackArmed) {
+    ackArmed = true; chirp(1);             // lepas sekarang = ACK paksa
   }
 }
 
@@ -851,6 +948,7 @@ void setup() {
 
   loadThresholds();
   loadNetPrefs();
+  loadNets();
   buildParams();
 
   WiFi.mode(WIFI_STA);
