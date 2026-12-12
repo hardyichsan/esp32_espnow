@@ -3,3 +3,4 @@
 *.log
 include/blynk_secrets.h
 TAHAP*.md
+docs/
