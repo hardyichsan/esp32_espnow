@@ -9,6 +9,18 @@ node 1..4  --ESP-NOW (tiap 10-12 s)-->  gateway  --WiFi (tiap 60 s)-->  Blynk Io
                                           |-- LCD 20x4, buzzer, tombol
 ```
 
+## Cara kerja
+
+1. **Node** membaca sensor tiap 10-12 detik saat radionya mati (agar tidak memanaskan sensor), menghidupkan
+   radio, mengirim satu paket (nomor node, suhu, RH, nomor urut, status sensor), lalu mematikan radio lagi.
+2. **Gateway** menerima paket, memperbarui LCD, dan membandingkannya dengan batas suhu dan RH.
+3. **Alarm:** pelanggaran batas di-latch per node dan baru hilang setelah node itu kembali aman. Node yang
+   diam atau sensornya rusak memicu alarm fault dengan pola buzzer berbeda. Tombol dapat me-mute bunyi.
+4. **Cloud:** tiap 60 detik gateway mengirim data ke Blynk. Bila WiFi atau internet putus, pembacaan, LCD,
+   dan buzzer tetap berjalan; gateway menyambung ulang sendiri.
+5. **Channel:** ESP-NOW harus satu channel dengan router. Bila channel router berubah, node yang tidak lagi
+   mendapat ACK mencari gateway di channel 1..13 dan menyimpan channel barunya.
+
 ## Fitur
 
 - **Auto-pairing:** satu firmware untuk semua node; MAC gateway dan nomor node tidak di-hardcode.
