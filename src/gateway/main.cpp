@@ -16,6 +16,7 @@
  *  WIRING: LCD I2C 20x4 SDA=GPIO21 SCL=GPIO22 | tombol GPIO27->GND | buzzer aktif GPIO26.
  *  Tombol: pendek = ganti halaman | saat buzzer bunyi = MUTE | tahan >=3 s saat normal = buka/tutup
  *          portal | lepas setelah 3..8 s saat ada alarm = ACK paksa; tahan 8 s = portal.
+ *          Tahan saat menyalakan/reset = mode pairing node 60 s (serial: pair, pair list, pair clear).
  */
 
 // --- Blynk IoT: define HARUS sebelum include Blynk ---
@@ -44,12 +45,8 @@
 
 // -------------------- KONFIGURASI --------------------
 #define NUM_NODES        4
-uint8_t NODE_MAC[NUM_NODES][6] = {          // ISI dari mac_finder (urut node 1..4)
-  {0x9C, 0xCC, 0x01, 0xD0, 0xE7, 0x04},     // Node 1 (COM7)
-  {0xF8, 0x5B, 0x1B, 0x1F, 0x6F, 0x9C},     // Node 2 (COM11)
-  {0xF8, 0x5B, 0x1B, 0x1E, 0x65, 0x10},     // Node 3 (COM36)
-  {0xE8, 0x3D, 0xC1, 0x82, 0x58, 0xC0},     // Node 4 (COM8)
-};
+uint8_t NODE_MAC[NUM_NODES][6] = {{0}};     // hasil auto-pairing (NVS "pair"); nol = slot kosong
+#define PAIR_WINDOW_MS   60000UL
 #define NODES_EXPECTED_MASK 0x0F            // bit i = node i+1 terpasang (offline => alarm fault)
 
 #define LCD_ADDR         0x27
@@ -149,6 +146,38 @@ uint8_t  failsSinceScan = 0;
 
 bool nodeOnline(int i);
 void diagLoop();
+uint32_t pairUntil = 0;           // != 0: mode pairing aktif sampai millis() ini
+char     pairMsg[21] = "";
+bool     btnIgnore = false;       // tombol masih ditahan sejak boot: abaikan sampai dilepas
+
+static bool slotEmpty(int i) { static const uint8_t z[6] = {0}; return memcmp(NODE_MAC[i], z, 6) == 0; }
+void loadPairs() {
+  prefs.begin("pair", true);
+  if (prefs.getBytesLength("macs") == sizeof(NODE_MAC)) prefs.getBytes("macs", NODE_MAC, sizeof(NODE_MAC));
+  prefs.end();
+}
+void savePairs() { prefs.begin("pair", false); prefs.putBytes("macs", NODE_MAC, sizeof(NODE_MAC)); prefs.end(); }
+void pairingStart() {
+  pairUntil = millis() + PAIR_WINDOW_MS; if (!pairUntil) pairUntil = 1;
+  strcpy(pairMsg, "menunggu node...");
+  lastLcdRefresh = 0;
+  Serial.println("[PAIR] mode pairing AKTIF 60 s");
+}
+// Nomor untuk node ini: yang sudah dikenal tetap; nomor yang diminta bila kosong/offline;
+// selain itu slot kosong, lalu slot yang offline (unit pengganti). -1 = penuh.
+int assignSlot(const uint8_t *mac, uint8_t want) {
+  int cur = -1;
+  for (int i = 0; i < NUM_NODES; i++) if (memcmp(NODE_MAC[i], mac, 6) == 0) cur = i;
+  int pick = -1;
+  if (want >= 1 && want <= NUM_NODES && (cur == want - 1 || slotEmpty(want - 1) || !nodeOnline(want - 1))) pick = want - 1;
+  if (pick < 0) pick = cur;
+  for (int i = 0; i < NUM_NODES && pick < 0; i++) if (slotEmpty(i) && !nodeOnline(i)) pick = i;
+  for (int i = 0; i < NUM_NODES && pick < 0; i++) if (!nodeOnline(i)) pick = i;
+  if (pick < 0) return -1;
+  if (cur >= 0 && cur != pick) memset(NODE_MAC[cur], 0, 6);
+  if (memcmp(NODE_MAC[pick], mac, 6) != 0 || (cur >= 0 && cur != pick)) { memcpy(NODE_MAC[pick], mac, 6); savePairs(); }
+  return pick;
+}
 
 // ============================================================
 //  NVS
@@ -221,7 +250,7 @@ void rememberNet(const String &ssid, const String &pass) {
 // ============================================================
 //  Diagnostik (serial). Callback ESP-NOW jalan di WiFi task: jangan print di sana.
 // ============================================================
-enum DiagKind : uint8_t { DIAG_OK, DIAG_BAD_LEN, DIAG_BAD_ID, DIAG_PROBE };
+enum DiagKind : uint8_t { DIAG_OK, DIAG_BAD_LEN, DIAG_BAD_ID, DIAG_PROBE, DIAG_PAIR, DIAG_FOREIGN };
 struct DiagEvent {
   uint8_t  mac[6];
   uint8_t  kind;
@@ -319,6 +348,28 @@ static void diagPrintEvent(const DiagEvent &e) {
     Serial.printf("[RX] DIBUANG node_id=%u di luar 1..%d dari %s\n", e.node_id, NUM_NODES, m);
     return;
   }
+  if (e.kind == DIAG_PAIR) {
+    if (!pairUntil) { Serial.printf("[PAIR] permintaan dari %s diabaikan (mode pairing tidak aktif)\n", m); return; }
+    int slot = assignSlot(e.mac, e.node_id);
+    if (slot < 0) { Serial.printf("[PAIR] %s ditolak: semua 4 slot terisi dan online\n", m); strcpy(pairMsg, "slot penuh"); return; }
+    if (!esp_now_is_peer_exist(e.mac)) {
+      esp_now_peer_info_t p = {};
+      memcpy(p.peer_addr, e.mac, 6); p.ifidx = WIFI_IF_STA;
+      esp_now_add_peer(&p);
+    }
+    uint8_t pch = 0; wifi_second_chan_t sc; esp_wifi_get_channel(&pch, &sc);
+    pair_ack_t ak = {{'P', 'A', 'K'}, (uint8_t)(slot + 1), pch};
+    esp_now_send(e.mac, (uint8_t *)&ak, sizeof(ak));
+    Serial.printf("[PAIR] %s -> node %d (ch %u)\n", m, slot + 1, pch);
+    snprintf(pairMsg, sizeof pairMsg, "OK: node %d", slot + 1);
+    pairUntil = millis() + PAIR_WINDOW_MS; lastLcdRefresh = 0;   // perpanjang untuk node berikutnya
+    return;
+  }
+  if (e.kind == DIAG_FOREIGN) {
+    diagNode[e.node_id - 1].badMac++;
+    Serial.printf("[RX] DIBUANG: node_id=%u dari %s, slot itu dipasangkan dengan unit lain\n", e.node_id, m);
+    return;
+  }
   if (e.kind == DIAG_PROBE) {
     replyChannel(e.mac);
     if (e.node_id >= 1 && e.node_id <= NUM_NODES) diagNode[e.node_id - 1].probes++;
@@ -337,13 +388,12 @@ static void diagPrintEvent(const DiagEvent &e) {
   }
   d.seen = true; d.lastSeq = e.seq; d.rx++; d.rssi = e.rssi;
 
-  bool macOk = memcmp(e.mac, NODE_MAC[e.node_id - 1], 6) == 0;
-  if (!macOk) d.badMac++;
+  bool macOk = !slotEmpty(e.node_id - 1);   // unit lain sudah dibuang di handleRecv
 
   char rs[8];
   if (e.rssi) snprintf(rs, sizeof rs, "%d", (int)e.rssi); else strcpy(rs, "n/a");
   Serial.printf("[RX] node=%u seq=%u T=%.2f H=%.2f status=0x%02X rssi=%s mac=%s%s%s%s\n",
-                e.node_id, e.seq, e.t, e.h, e.status, rs, m, macOk ? "" : " MAC!=NODE_MAC[]", gap, note);
+                e.node_id, e.seq, e.t, e.h, e.status, rs, m, macOk ? "" : " (belum dipasangkan)", gap, note);
   if (!(e.status & ST_SENSOR_OK))
     Serial.printf("[FAULT] node=%u sensor fault bits=0x%02X%s%s%s%s%s%s\n", e.node_id, e.status,
                   (e.status & ST_BUSY_TIMEOUT) ? " BUSY_TIMEOUT" : "", (e.status & ST_CRC_FAIL) ? " CRC_FAIL" : "",
@@ -422,10 +472,18 @@ void handleRecv(const uint8_t *mac, const uint8_t *data, int len) {
     diagPush(mac, nullptr, len, DIAG_PROBE, data[3]);
     return;
   }
+  if (len == (int)sizeof(pair_req_t) && data[0] == 'P' && data[1] == 'R' && data[2] == 'Q') {
+    diagPush(mac, nullptr, len, DIAG_PAIR, data[3]);
+    return;
+  }
   if (len != (int)sizeof(sensor_packet_t)) { diagPush(mac, nullptr, len, DIAG_BAD_LEN); return; }
   sensor_packet_t pkt;
   memcpy(&pkt, data, sizeof(pkt));
   if (pkt.node_id < 1 || pkt.node_id > NUM_NODES) { diagPush(mac, &pkt, len, DIAG_BAD_ID); return; }
+  if (!slotEmpty(pkt.node_id - 1) && memcmp(mac, NODE_MAC[pkt.node_id - 1], 6) != 0) {
+    diagPush(mac, &pkt, len, DIAG_FOREIGN);
+    return;
+  }
   diagPush(mac, &pkt, len, DIAG_OK);
 
   int idx = pkt.node_id - 1;
@@ -719,7 +777,15 @@ portal_ended:
 // Provisioning lewat serial (password tidak ada di source): "wifi SSID|PASSWORD" atau "wifi clear".
 void handleSerialCmd(String c) {
   c.trim();
-  if (c.startsWith("wifi clear")) {
+  if (c == "pair") pairingStart();
+  else if (c == "pair list") {
+    for (int i = 0; i < NUM_NODES; i++)
+      Serial.printf("[PAIR] node %d: %02X:%02X:%02X:%02X:%02X:%02X%s\n", i + 1, NODE_MAC[i][0], NODE_MAC[i][1], NODE_MAC[i][2],
+                    NODE_MAC[i][3], NODE_MAC[i][4], NODE_MAC[i][5], slotEmpty(i) ? " (kosong)" : "");
+  } else if (c == "pair clear") {
+    memset(NODE_MAC, 0, sizeof(NODE_MAC)); savePairs();
+    Serial.println("[PAIR] semua slot dikosongkan");
+  } else if (c.startsWith("wifi clear")) {
     WiFi.disconnect(false, true);
     savedSsid = ""; savedPsk = ""; wifiConnecting = false;
     netCount = 0; saveNets();
@@ -770,6 +836,7 @@ void handleButton() {
   static bool     done = false, consumed = false, ackArmed = false;
 
   bool raw = digitalRead(PIN_BUTTON);
+  if (btnIgnore) { if (raw == HIGH) btnIgnore = false; return; }
   if (raw != lastRaw) { lastRaw = raw; lastChange = millis(); }
 
   if ((millis() - lastChange) > 30 && raw != stable) {
@@ -876,6 +943,16 @@ void drawPageSetup() {
 void refreshLcd() {
   if (millis() - lastLcdRefresh < LCD_REFRESH_MS) return;
   lastLcdRefresh = millis();
+  if (pairUntil) {
+    int32_t left = (int32_t)(pairUntil - millis());
+    if (left > 0) {
+      lcdLine(0, "PAIRING"); lcdLine(1, pairMsg);
+      lcdLine(2, String("sisa ") + String(left / 1000) + " s"); lcdLine(3, "nyalakan node");
+      return;
+    }
+    pairUntil = 0;
+    Serial.println("[PAIR] mode pairing selesai");
+  }
   if (lcdPage == 3 && !wm.getConfigPortalActive()) lcdPage = 0;
   switch (lcdPage) {
     case 0: drawPageData();      break;
@@ -949,6 +1026,7 @@ void setup() {
   loadThresholds();
   loadNetPrefs();
   loadNets();
+  loadPairs();
   buildParams();
 
   WiFi.mode(WIFI_STA);
@@ -973,7 +1051,7 @@ void setup() {
   Serial.println("\n=========== GATEWAY BOOT (tahap 2) ===========");
   Serial.printf("core=%d.%d.%d  reset_reason=%d  payload=%u byte\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH, (int)esp_reset_reason(), (unsigned)sizeof(sensor_packet_t));
-  Serial.printf("STA MAC (isi ke GATEWAY_MAC node): %02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  Serial.printf("STA MAC: %02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   for (int i = 0; i < NUM_NODES; i++)
     Serial.printf("NODE_MAC[%d] = %02X:%02X:%02X:%02X:%02X:%02X\n", i + 1, NODE_MAC[i][0], NODE_MAC[i][1], NODE_MAC[i][2], NODE_MAC[i][3], NODE_MAC[i][4], NODE_MAC[i][5]);
   Serial.printf("Threshold aktif: T[%.1f..%.1f] H[%.1f..%.1f]\n", th.tMin, th.tMax, th.hMin, th.hMax);
@@ -990,6 +1068,11 @@ void setup() {
   lcd.clear();
   lastLcdRefresh = 0;
   nextWifiTry = millis();
+
+  // Tombol ditahan saat menyalakan/reset = mode pairing.
+  uint32_t h0 = millis();
+  while (digitalRead(PIN_BUTTON) == LOW && millis() - h0 < 1000) delay(10);
+  if (millis() - h0 >= 1000) { btnIgnore = true; pairingStart(); }
 }
 
 void loop() {

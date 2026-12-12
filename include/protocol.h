@@ -43,3 +43,16 @@ typedef struct __attribute__((packed)) {
   uint8_t channel;
 } chan_packet_t;
 static_assert(sizeof(chan_packet_t) == 4, "chan_packet_t harus 4 byte");
+
+// Auto-pairing. Node yang belum berpasangan mem-broadcast PRQ di tiap channel; gateway HANYA
+// membalas PAK saat mode pairing aktif. Node menyimpan MAC pengirim PAK, nomor node, dan channel.
+typedef struct __attribute__((packed)) {
+  uint8_t magic[3];   // 'P','R','Q'
+  uint8_t want_id;    // nomor node yang diminta, 0 = terserah gateway
+} pair_req_t;
+typedef struct __attribute__((packed)) {
+  uint8_t magic[3];   // 'P','A','K'
+  uint8_t node_id;    // nomor yang diberikan gateway, 0 = penuh/ditolak
+  uint8_t channel;
+} pair_ack_t;
+static_assert(sizeof(pair_req_t) == 4 && sizeof(pair_ack_t) == 5, "ukuran paket pairing");

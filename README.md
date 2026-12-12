@@ -4,6 +4,7 @@
 > Build: `pio run`; upload node: `pio run -e node1 -t upload` (node1..node4); gateway: `pio run -e gateway -t upload`.
 > Blynk: salin `include/blynk_secrets.example.h` menjadi `include/blynk_secrets.h` dan isi (tidak ikut git).
 > WiFi gateway: lewat portal, atau serial 115200 `wifi SSID|PASSWORD`, `wifi list`, `wifi forget SSID`, `wifi clear` (menyimpan 5 jaringan terakhir).
+> Pairing: tahan tombol gateway saat menyalakan (atau serial `pair`), lalu nyalakan node; MAC gateway dan nomor node diatur otomatis. Lepas pasangan: tahan BOOT node 5 s, atau serial `unpair` / `id <1..4>`.
 > Tombol gateway: tahan 3 s = portal; saat ada alarm, lepas setelah 3..8 s = ACK paksa, tahan 8 s = portal. Kalibrasi node lewat serial: `cal t <C>`, `cal h <%>`, `duty on|off`, `show`.
 
 

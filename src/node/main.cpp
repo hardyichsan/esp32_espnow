@@ -5,7 +5,7 @@
  * Perilaku push (interval, jitter, payload) TIDAK diubah.
  *
  * Wiring: AHT SDA->GPIO5, SCL->GPIO6, VCC->3V3, GND->GND. LED onboard GPIO8 (active LOW).
- * Sebelum flash tiap unit: NODE_ID (build_flags -DNODE_ID=n), GATEWAY_MAC, WIFI_CHANNEL.
+ * Satu firmware untuk semua unit: MAC gateway dan nomor node didapat lewat auto-pairing.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -18,9 +18,15 @@
 
 // -------------------- KONFIGURASI --------------------
 #ifndef NODE_ID
-#define NODE_ID 1                                          // 1..4, di-set via build_flags
+#define NODE_ID 0              // nomor yang DIMINTA saat pairing; 0 = gateway yang menentukan
 #endif
-uint8_t GATEWAY_MAC[6] = {0x00, 0x70, 0x07, 0xA3, 0x5C, 0xDC}; // STA MAC gateway (COM6)
+uint8_t GATEWAY_MAC[6] = {0};  // diisi dari NVS hasil auto-pairing
+uint8_t nodeId = 0;            // 1..4 setelah berpasangan
+uint8_t wantId = NODE_ID;
+bool    paired = false;
+#define PAIR_WAIT_MS   150     // tunggu balasan per channel
+#define PAIR_RETRY_MS  3000UL
+#define BOOT_BTN_PIN   9       // tombol BOOT C3 SuperMini: tahan 5 s saat berjalan = lepas pasangan
 // Channel default = ESPNOW_CHANNEL (include/protocol.h). Channel aktif bisa berubah lewat
 // channel hunting dan disimpan di NVS.
 #define WIFI_CHANNEL   ESPNOW_CHANNEL
@@ -79,7 +85,14 @@ void onSent(const uint8_t *mac, esp_now_send_status_t status) {
 }
 
 volatile uint8_t gwReportedCh = 0;      // diisi balasan 'CHN' dari gateway
+volatile bool pairGot = false;           // diisi balasan 'PAK' (hanya diterima saat belum berpasangan)
+uint8_t pairMac[6]; volatile uint8_t pairId = 0, pairCh = 0;
 static void handleGatewayMsg(const uint8_t *mac, const uint8_t *data, int len) {
+  if (!paired && !pairGot && len == (int)sizeof(pair_ack_t) && data[0] == 'P' && data[1] == 'A' && data[2] == 'K' &&
+      data[3] >= 1 && data[3] <= 4 && data[4] >= 1 && data[4] <= 13) {
+    memcpy(pairMac, mac, 6); pairId = data[3]; pairCh = data[4]; pairGot = true;
+    return;
+  }
   if (len == (int)sizeof(chan_packet_t) && memcmp(mac, GATEWAY_MAC, 6) == 0 &&
       data[0] == 'C' && data[1] == 'H' && data[2] == 'N' && data[3] >= 1 && data[3] <= 13)
     gwReportedCh = data[3];
@@ -90,7 +103,14 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) { han
 void onRecv(const uint8_t *mac, const uint8_t *data, int len) { handleGatewayMsg(mac, data, len); }
 #endif
 
+static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static bool addGatewayPeer() {
+  if (!esp_now_is_peer_exist(BCAST)) {
+    esp_now_peer_info_t b = {};
+    memcpy(b.peer_addr, BCAST, 6); b.ifidx = WIFI_IF_STA;
+    esp_now_add_peer(&b);
+  }
+  if (!paired) return true;
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, GATEWAY_MAC, 6);
   peer.channel = 0;                 // 0 = pakai channel aktif (agar channel hunting bisa pindah)
@@ -135,15 +155,31 @@ static void compensate(float &t, float &h) {
 }
 
 static void showConfig() {
-  Serial.printf("[CFG] node=%d calT=%.2f C calH=%.2f %% duty=%s cpu=%u MHz ch=%u\n", NODE_ID, calT, calH,
+  Serial.printf("[CFG] paired=%d gw=%02X:%02X:%02X:%02X:%02X:%02X ", paired, GATEWAY_MAC[0], GATEWAY_MAC[1],
+                GATEWAY_MAC[2], GATEWAY_MAC[3], GATEWAY_MAC[4], GATEWAY_MAC[5]);
+  Serial.printf("node=%d calT=%.2f C calH=%.2f %% duty=%s cpu=%u MHz ch=%u\n", nodeId, calT, calH,
                 radioDuty ? "on" : "off", (unsigned)getCpuFrequencyMhz(), activeChannel);
 }
 static void applyDuty() {
   setCpuFrequencyMhz(radioDuty ? 80 : 160);
   if (radioDuty) radioDown(); else radioUp();
 }
+static void unpair() {
+  prefs.begin("node", false); prefs.remove("gw"); prefs.remove("id"); prefs.end();
+  Serial.println("[PAIR] pasangan dihapus, restart...");
+  delay(200);
+  ESP.restart();
+}
 static void handleCmd(String c) {
   c.trim();
+  if (c == "unpair") unpair();
+  if (c.startsWith("id ")) {                 // minta nomor tertentu, lalu pairing ulang
+    int v = c.substring(3).toInt();
+    if (v < 0 || v > 4) { Serial.println("[CFG] id harus 0..4"); return; }
+    prefs.begin("node", false); prefs.putUChar("want", v); prefs.end();
+    Serial.printf("[PAIR] nomor diminta=%d\n", v);
+    unpair();
+  }
   if (c.startsWith("cal t ") || c.startsWith("cal h ")) {
     float v = c.substring(6).toFloat();
     bool isT = c.charAt(4) == 't';
@@ -155,7 +191,7 @@ static void handleCmd(String c) {
     prefs.begin("node", false); prefs.putBool("duty", radioDuty); prefs.end();
     applyDuty();
   } else if (c != "show") {
-    Serial.println("[CFG] perintah: cal t <C> | cal h <%> | duty on|off | show");
+    Serial.println("[CFG] perintah: cal t <C> | cal h <%> | duty on|off | show | id <0..4> | unpair");
     return;
   }
   showConfig();
@@ -241,7 +277,7 @@ static uint8_t readSensor(float &t, float &h) {
 // Jika tidak ada yang meng-ACK (gateway mati), kembali ke channel semula.
 static bool probeChannel(uint8_t ch) {
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
-  probe_packet_t pr = {{'P', 'R', 'B'}, (uint8_t)NODE_ID};
+  probe_packet_t pr = {{'P', 'R', 'B'}, nodeId};
   sentPending = false;
   if (esp_now_send(GATEWAY_MAC, (uint8_t *)&pr, sizeof(pr)) != ESP_OK) return false;
   uint32_t t0 = millis();
@@ -291,9 +327,50 @@ static void huntChannel(const char *why) {
   }
 }
 
+// Satu putaran pairing: broadcast permintaan di channel 1..13 sampai gateway (mode pairing) menjawab.
+static void pairSweep() {
+  pair_req_t rq = {{'P', 'R', 'Q'}, wantId};
+  for (uint8_t ch = 1; ch <= 13 && !pairGot; ch++) {
+    esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    esp_now_send(BCAST, (uint8_t *)&rq, sizeof(rq));
+    uint32_t t0 = millis();
+    while (!pairGot && millis() - t0 < PAIR_WAIT_MS) delay(2);
+  }
+  sentPending = false;
+  if (!pairGot) {
+    esp_wifi_set_channel(activeChannel, WIFI_SECOND_CHAN_NONE);
+    Serial.println("[PAIR] belum ada jawaban. Aktifkan mode pairing di gateway (tahan tombol saat menyalakan).");
+    return;
+  }
+  memcpy(GATEWAY_MAC, pairMac, 6);
+  nodeId = pairId;
+  activeChannel = storedChannel = pairCh;
+  prefs.begin("node", false);
+  prefs.putBytes("gw", GATEWAY_MAC, 6); prefs.putUChar("id", nodeId); prefs.putUChar("ch", activeChannel);
+  prefs.end();
+  paired = true;
+  esp_wifi_set_channel(activeChannel, WIFI_SECOND_CHAN_NONE);
+  addGatewayPeer();
+  printMac("[PAIR] berhasil, gateway ", GATEWAY_MAC);
+  Serial.printf(" -> saya node %u, ch %u\n", nodeId, activeChannel);
+  applyDuty();
+}
+
+// Tombol BOOT ditahan 5 s (setelah menyala) = lepas pasangan. Restart setelah tombol dilepas.
+static void bootButtonService() {
+  static uint32_t since = 0;
+  if (digitalRead(BOOT_BTN_PIN) == HIGH) { since = 0; return; }
+  if (!since) since = millis();
+  if (millis() - since < 5000) return;
+  for (int i = 0; i < 6; i++) { digitalWrite(LED_PIN, i % 2); delay(100); }
+  digitalWrite(LED_PIN, HIGH);
+  while (digitalRead(BOOT_BTN_PIN) == LOW) delay(10);
+  unpair();
+}
+
 void pushReading() {
   sensor_packet_t pkt;
-  pkt.node_id = NODE_ID;
+  pkt.node_id = nodeId;
   pkt.seq     = seqCounter++;
   float t, h;                       // field packed tidak bisa di-bind ke float&
   pkt.status      = readSensor(t, h);   // dibaca saat radio masih mati (mode duty)
@@ -329,12 +406,19 @@ void setup() {
   while (!Serial && millis() - t0 < 3000) delay(10);   // tunggu USB CDC (C3)
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, HIGH);
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+  prefs.begin("node", true);
+  paired = prefs.getBytes("gw", GATEWAY_MAC, 6) == 6;
+  nodeId = prefs.getUChar("id", 0);
+  wantId = prefs.getUChar("want", NODE_ID);
+  prefs.end();
+  if (nodeId < 1 || nodeId > 4) paired = false;
 
   Serial.println();
   Serial.println("=========== NODE BOOT ===========");
   Serial.printf("core=%d.%d.%d  reset_reason=%d  node_id=%d\n",
                 ESP_ARDUINO_VERSION_MAJOR, ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH,
-                (int)esp_reset_reason(), NODE_ID);
+                (int)esp_reset_reason(), nodeId);
 
   sensorOk = aht.begin(SDA_PIN, SCL_PIN);
   if (!sensorOk) Serial.println("PERINGATAN: AHT tidak siap. Paket tetap dikirim dgn status fault, re-init otomatis tiap push.");
@@ -371,11 +455,10 @@ void setup() {
   Serial.printf("Channel     : aktif=%u tersimpan/default=%u %s\n", pch, activeChannel, pch == activeChannel ? "(OK)" : "(MISMATCH!)");
   { int8_t qp = 0; esp_wifi_get_max_tx_power(&qp); Serial.printf("TX power    : %.2f dBm (quarter-dBm=%d)\n", qp * 0.25f, qp); }
   Serial.printf("Payload     : %u byte, interval %d..%d ms\n", (unsigned)sizeof(sensor_packet_t), PUSH_BASE_MS, PUSH_BASE_MS + PUSH_JITTER_MS);
-  bool gwZero = (GATEWAY_MAC[3] | GATEWAY_MAC[4] | GATEWAY_MAC[5]) == 0;  // placeholder lama
-  if (gwZero) Serial.println("PERINGATAN: GATEWAY_MAC masih placeholder (XX:00:00:00). Isi dari mac_finder!");
+  if (!paired) Serial.println("BELUM BERPASANGAN: mencari gateway yang sedang mode pairing.");
   Serial.println("=================================");
 
-  huntChannel("hunt saat boot");      // sinkronkan channel dgn gateway/router sekarang
+  if (paired) huntChannel("hunt saat boot");      // sinkronkan channel dgn gateway/router sekarang
   randomSeed(esp_random());
   nextInterval = PUSH_BASE_MS + random(0, PUSH_JITTER_MS);
 
@@ -384,7 +467,7 @@ void setup() {
   calH = prefs.getFloat("calH", 0.0f);
   radioDuty = prefs.getBool("duty", true);
   prefs.end();
-  applyDuty();
+  if (paired) applyDuty();            // belum berpasangan: radio tetap menyala
   showConfig();
 }
 
@@ -400,6 +483,18 @@ void loop() {
 
   uint32_t now = millis();
   serialService();
+  bootButtonService();
+  if (!paired) {
+    static uint32_t lastSweep = 0;
+    if (!lastSweep || now - lastSweep >= PAIR_RETRY_MS) {
+      digitalWrite(LED_PIN, LOW);
+      pairSweep();
+      digitalWrite(LED_PIN, HIGH);
+      lastSweep = millis();
+    }
+    delay(10);
+    return;
+  }
   if (txFailStreak >= HUNT_AFTER_FAILS && now >= nextHuntAt) {
     radioUp();
     huntChannel("ACK gagal beruntun");
